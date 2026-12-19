@@ -3,6 +3,7 @@ import functools
 import gzip
 import os
 import re
+import struct
 import sys
 import time
 import zlib
@@ -12,6 +13,46 @@ sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), "../..
 from brigadier.string_reader import StringReader
 
 from mutf8.mutf8 import encode_modified_utf8, decode_modified_utf8
+
+
+def _decode_java_utf8(raw_bytes):
+    """Decodes Java's modified UTF-8, as decode_modified_utf8 does, but much faster for most strings.
+
+    decode_modified_utf8 is always correct, and the last line uses it. Everything before that line is only a
+    shortcut: it tries Python's built-in UTF-8 decoder, and uses its result only where that result is certain to be
+    the same.
+
+    Java's modified UTF-8 differs from UTF-8 only in how it writes NUL (C0 80) and characters outside the BMP (as
+    surrogate pairs, ED A0 80 and so on), and strict UTF-8 rejects both. So if the bytes have no zero byte, no
+    4-byte UTF-8 sequence (lead byte F0 or above) and decode as strict UTF-8, both decoders give the same string.
+
+    The try below is that test, not error handling. When it fails, nothing is lost: the bytes go to
+    decode_modified_utf8, which decodes them or, if they are invalid, raises its own error. A bare zero byte, which
+    decode_modified_utf8 rejects, is sent there too."""
+    if raw_bytes and max(raw_bytes) < 0xF0 and b'\x00' not in raw_bytes:
+        try:
+            return raw_bytes.decode('utf-8')
+        except UnicodeDecodeError:
+            pass  # Not plain UTF-8: fall back to the full decoder below
+    return decode_modified_utf8(raw_bytes)
+
+
+def _encode_java_utf8(value):
+    """Encodes Java's modified UTF-8, as encode_modified_utf8 does, but much faster for most strings.
+
+    The same shortcut as _decode_java_utf8, the other way round: encode_modified_utf8 is always correct, and the
+    built-in UTF-8 encoder's result is used only where it is certain to be the same. That is when the string
+    encodes as strict UTF-8 (no surrogates) with no NUL and no character outside the BMP (no 4-byte sequence).
+
+    The try and the check after it are those tests, not error handling. Any string that fails either goes to
+    encode_modified_utf8."""
+    try:
+        data = value.encode('utf-8')
+    except UnicodeEncodeError:
+        return encode_modified_utf8(value)  # Surrogates: not plain UTF-8, use the full encoder
+    if data and (max(data) >= 0xF0 or b'\x00' in data):
+        return encode_modified_utf8(value)  # NUL or outside the BMP: written differently by Java, use the full encoder
+    return data
 
 from pathlib import Path
 
@@ -145,6 +186,11 @@ class _DataTag(_Tag):
 
     def to_bytes(self, use_mutf8=True):
         return Buffer.pack(self.fmt, self.value)
+
+    def deep_copy(self):
+        # Through struct as through bytes, so floats are rounded to their width and out of range values raise
+        fmt = '>' + self.fmt
+        return type(self)(struct.unpack(fmt, struct.pack(fmt, self.value))[0])
 
     def diff(self, other, order_matters=True, show_values=False, path=''):
         if type(self) != type(other):
@@ -466,7 +512,7 @@ class TagString(_Tag):
         raw_bytes = buff.read(string_length)
         if use_mutf8:
             try:
-                value = decode_modified_utf8(raw_bytes)
+                value = _decode_java_utf8(raw_bytes)
             except Exception:
                 try:
                     raw_bytes.decode(encoding='utf-8')
@@ -486,9 +532,25 @@ class TagString(_Tag):
                 raise
         return cls(value)
 
+    def deep_copy(self):
+        # super().deep_copy() is always correct: it writes the tag to bytes and reads it back. This skips that round
+        # trip where it is certain to give back the same string, which is any str without surrogates. Strings are
+        # immutable, so the copy can share it.
+        #
+        # The try is that test, not error handling: encoding as UTF-8 fails exactly when the string holds a
+        # surrogate. Those strings take the full round trip, because it changes them: a surrogate pair held as two
+        # characters ('\ud83c\udf0a') comes back as the one character it encodes.
+        if type(self.value) is str:
+            try:
+                self.value.encode('utf-8')
+            except UnicodeEncodeError:
+                return super().deep_copy()  # Holds surrogates: the full round trip through bytes
+            return type(self)(self.value)
+        return super().deep_copy()
+
     def to_bytes(self, use_mutf8=True):
         if use_mutf8:
-            data = encode_modified_utf8(self.value)
+            data = _encode_java_utf8(self.value)
         else:
             data = self.value.encode(encoding='utf-8')
         return Buffer.pack('H', len(data)) + data
@@ -608,6 +670,9 @@ class TagList(_Tag):
         inner_kind_id, array_length = buff.unpack('bi')
         inner_kind = _kinds[inner_kind_id]
         return cls([inner_kind.from_buff(buff, use_mutf8) for _ in range(array_length)])
+
+    def deep_copy(self):
+        return type(self)([tag.deep_copy() for tag in self.value])
 
     def to_bytes(self, use_mutf8=True):
         if len(self.value) > 0:
@@ -860,6 +925,14 @@ class TagCompound(_Tag):
             value[name] = tag
             if cls.root:
                 return cls(value)
+
+    def deep_copy(self):
+        if self.root:
+            return super().deep_copy()  # A root keeps only its first entry through bytes
+        value = collections.OrderedDict() if self.preserve_order else {}
+        for name, tag in self.value.items():
+            value[name] = tag.deep_copy()
+        return type(self)(value)
 
     def to_bytes(self, use_mutf8=True):
         string = b""

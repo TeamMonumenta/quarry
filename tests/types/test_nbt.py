@@ -2,6 +2,7 @@
 import gzip
 import os.path
 from quarry.types.nbt import *
+from quarry.types.nbt import _ArrayTag
 TagCompound.preserve_order = True # for testing purposes.
 
 
@@ -117,3 +118,38 @@ def test_manual_bigtest_to_obj():
                 "name": TagString("Eggbert"),
                 "value": TagFloat(0.5)})})})})
     assert bigtest.to_obj() == bigtest_to_obj
+
+
+def _same_tree(a, b):
+    assert type(a) is type(b)
+    if isinstance(a, TagCompound):
+        assert type(a.value) is type(b.value) and list(a.value) == list(b.value)
+        for name in a.value:
+            _same_tree(a.value[name], b.value[name])
+    elif isinstance(a, TagList):
+        assert len(a.value) == len(b.value)
+        for x, y in zip(a.value, b.value):
+            _same_tree(x, y)
+    else:
+        assert a.to_bytes() == b.to_bytes() and type(a.value) is type(b.value)
+        if not isinstance(a, _ArrayTag):
+            assert a.value == b.value
+
+
+def test_deep_copy_matches_a_round_trip_through_bytes():
+    bigtest = next(iter(NBTFile.load(bigtest_path).root_tag.value.values()))
+    built = TagCompound({"f": TagFloat(0.1), "fl": TagList([TagFloat(0.1), TagFloat(2.5)]), "d": TagDouble(0.1),
+                         "s": TagString("\u00a7a\U0001f30a\u0000"), "e": TagList([]), "c": TagCompound({}),
+                         "p": TagString("\ud83c\udf0a"), "h": TagString("a\ud83c"), "r": TagString("\udf0a\ud83c")})
+    for tag in (bigtest, built):
+        copy = tag.deep_copy()
+        _same_tree(copy, type(tag).from_bytes(tag.to_bytes()))
+        assert copy is not tag
+
+
+def test_deep_copy_is_independent():
+    tag = TagCompound({"l": TagList([TagInt(1)]), "c": TagCompound({})})
+    copy = tag.deep_copy()
+    copy.value["l"].value.append(TagInt(2))
+    copy.value["c"].value["k"] = TagByte(1)
+    assert len(tag.value["l"].value) == 1 and tag.value["c"].value == {}
